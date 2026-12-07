@@ -94,7 +94,18 @@ void usart1_isr(void)
   */
 static void clock_init(void)
 {
+#ifdef CONFIG_BOOT_CLOCK_HSI_8MHZ
+    /** Run straight off the 8MHz HSI: no PLL, no flash wait state change.
+      * For units with clone MCUs that misbehave during the 48MHz clock
+      * bring-up. The bootloader has no need for speed and the peripheral
+      * drivers pick the frequency up from the rcc_*_frequency globals. */
+    rcc_ahb_frequency = 8000000;
+    rcc_apb1_frequency = 8000000;
+    rcc_apb2_frequency = 8000000;
+#else
     rcc_clock_setup_in_hsi_out_48mhz();
+    // rcc_clock_setup_pll(&rcc_hsi_configs[RCC_CLOCK_HSI_48MHZ]);
+#endif
     rcc_periph_clock_enable(RCC_GPIOA);
     rcc_periph_clock_enable(RCC_GPIOB);
     rcc_periph_clock_enable(RCC_GPIOC);
@@ -113,7 +124,7 @@ static void usart_init(void)
     gpio_set_mode(GPIOA, GPIO_MODE_INPUT, GPIO_CNF_INPUT_FLOAT, GPIO_USART1_RX);
 
     nvic_enable_irq(NVIC_USART1_IRQ);
-    usart_set_baudrate(USART1, CONFIG_BAUDRATE); /** Baudrate set in makefile */
+    usart_set_baudrate(USART1, 9600); /** Always start at 9600; flasher switches via cmd_set_baud if needed */
     usart_set_databits(USART1, 8);
     usart_set_stopbits(USART1, USART_STOPBITS_1);
     usart_set_mode(USART1, USART_MODE_TX_RX);
@@ -123,6 +134,35 @@ static void usart_init(void)
     // Enable USART1 Receive interrupt.
     USART_CR1(USART1) |= USART_CR1_RXNEIE;
 
+    usart_enable(USART1);
+}
+
+/**
+  * @brief Check if baud rate is in the supported set
+  * @param baud baud rate to check
+  * @retval true if valid
+  */
+bool opendps_is_valid_baud(uint32_t baud)
+{
+    switch (baud) {
+        case 9600: case 19200: case 38400: case 57600: case 115200:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/**
+  * @brief Reconfigure USART1 to a new baud rate (session only, not saved)
+  * @param baud new baud rate (9600, 19200, 38400, 57600, or 115200)
+  * @retval none
+  */
+void hw_set_baudrate_boot(uint32_t baud)
+{
+    /* Caller (cmd_set_baud handler) already validated baud value */
+    usart_wait_send_ready(USART1);
+    usart_disable(USART1);
+    usart_set_baudrate(USART1, baud);
     usart_enable(USART1);
 }
 

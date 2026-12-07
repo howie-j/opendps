@@ -1,12 +1,18 @@
 BINARY = dpsboot
 
 # The baudrate used for serial communications, defaults to 9600
-BAUDRATE ?= 9600
+BAUDRATE ?= 19200
 
 GIT_VERSION := $(shell git describe --abbrev=4 --dirty --always --tags)
 CFLAGS = -I. -I../opendps -DGIT_VERSION=\"$(GIT_VERSION)\" -DCONFIG_PAST_NO_GC -DCONFIG_BAUDRATE=$(BAUDRATE)
-# Future optimisation: saves ~600 bytes but does not work for gcc <= 7
-#CFLAGS += -flto
+# LTO saves ~600 bytes; requires gcc > 7 (all modern ARM toolchains qualify)
+CFLAGS += -flto
+
+# Build with CLOCK_8MHZ=1 to skip the 48MHz PLL bring-up and run off HSI.
+# For units with clone MCUs that hang or fault during the 48MHz clock setup.
+ifeq ($(CLOCK_8MHZ),1)
+	CFLAGS += -DCONFIG_BOOT_CLOCK_HSI_8MHZ
+endif
 
 EXT_DIR = ../opendps/
 

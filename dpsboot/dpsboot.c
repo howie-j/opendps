@@ -34,6 +34,7 @@
 #include <usart.h>
 #include <timer.h>
 #include <flash.h>
+#include <iwdg.h>
 #include "tick.h"
 #include "hw.h"
 #include "ringbuf.h"
@@ -114,6 +115,11 @@ static void handle_upgrade(void)
 
     while(1) {
         uint16_t b;
+        /** The app may have started the IWDG which keeps running across the
+          * soft reset into this bootloader and cannot be disabled. Keep it
+          * fed or it will reset us mid upgrade (kicking an unstarted IWDG
+          * is harmless). */
+        iwdg_reset();
         if (ringbuf_get(&rx_buf, &b)) {
             if (b == _SOF) {
                 receiving_frame = true;
@@ -181,7 +187,7 @@ static void send_frame(const frame_t *frame)
 }
 
 /**
-  * @brief Handle a receved frame
+  * @brief Handle a received frame
   * @param frame the received frame
   * @param length length of frame
   * @retval None
@@ -190,15 +196,18 @@ static void handle_frame(uint8_t *payload, uint32_t length)
 {
     command_t cmd = cmd_response;
     upgrade_status_t status;
-    frame_t frame;
-    int32_t payload_len = uframe_extract_payload(&frame, payload, length);
+    int32_t payload_len = uframe_extract_payload_inplace(payload, length);
+
+    iwdg_reset(); /** Cover the flash erase/write below in case the app started the IWDG */
 
     if (payload_len > 0) {
-        cmd = frame.buffer[0];
+        cmd = payload[0];
         switch(cmd) {
             case cmd_upgrade_start:
             {
                 {
+                    frame_t frame;
+                    uframe_from_extracted_payload(&frame, payload, payload_len);
                     start_frame_unpacking(&frame);
                     unpack8(&frame, &cmd);
                     unpack16(&frame, &chunk_size);
@@ -228,7 +237,7 @@ static void handle_frame(uint8_t *payload, uint32_t length)
                             /** Note, payload contains 1 frame type byte and N bytes data */
                             for (uint32_t i = 0; i < (uint32_t) chunk_length; i+=4) {
                                 word = payload[i+4] << 24 | payload[i+3] << 16 | payload[i+2] << 8 | payload[i+1];
-                                /** @todo: Handle binaries not size aliged to 4 bytes */
+                                /** @todo: Handle binaries not size aligned to 4 bytes */
                                 if (!flash_write32(cur_flash_address+i, word)) {
                                     status = upgrade_flash_error;
                                     break;
@@ -260,6 +269,28 @@ static void handle_frame(uint8_t *payload, uint32_t length)
                     }
                 }
                 break;
+            case cmd_set_baud:
+            {
+                uint32_t baud = 0;
+                if (payload_len >= 5) {
+                    baud = (uint32_t)payload[1] << 24 | (uint32_t)payload[2] << 16 |
+                           (uint32_t)payload[3] << 8  | (uint32_t)payload[4];
+                }
+                uint8_t valid = opendps_is_valid_baud(baud) ? 1 : 0;
+                {
+                    frame_t frame;
+                    set_frame_header(&frame);
+                    pack8(&frame, cmd_response | cmd_set_baud);
+                    pack8(&frame, valid);
+                    end_frame(&frame);
+                    send_frame(&frame);
+                }
+                if (valid) {
+                    usart_wait_send_ready(USART1);
+                    hw_set_baudrate_boot(baud);
+                }
+                break;
+            }
             default:
                 break;
         }
@@ -281,8 +312,16 @@ int main(void)
     ringbuf_init(&rx_buf, (uint8_t*) buffer, sizeof(buffer));
     hw_init(&rx_buf);
 
+    /** If the app started the IWDG (200ms period) it survives the soft reset
+      * into this bootloader and cannot be disabled. Keep it fed from the very
+      * start or we will be reset over and over during an upgrade, tearing
+      * flash writes and corrupting past. Kicking an unstarted IWDG is a nop. */
+    iwdg_reset();
+
     do {
-        if (hw_check_forced_upgrade()) {
+        bool forced = hw_check_forced_upgrade();
+        iwdg_reset(); /** hw_check_forced_upgrade blocks for 100ms */
+        if (forced) {
             /** This gives us an opportunity to enter upgrade as early as
               * possible in case we flashed something really really fishy. */
             enter_upgrade = true;
